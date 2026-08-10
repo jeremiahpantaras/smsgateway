@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+virt/
+venv/
+env/
+
+# Environment variables
+.env
+
+# Database
+db.sqlite3
+
+# Celery
+celerybeat-schedule
+*.pid
+
+# macOS
+.DS_Store
+
+# IDEs
+.idea/
+.vscode/
+
+# Ignore the mobile directory in the root backend tracking if you want to track it separately.
+# However, usually it's fine to track both in a monorepo unless they have separate git histories.
