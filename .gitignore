@@ -25,5 +25,8 @@ celerybeat-schedule
 .idea/
 .vscode/
 
+# Redis snapshot
+dump.rdb
+
 # Ignore the mobile directory in the root backend tracking if you want to track it separately.
 # However, usually it's fine to track both in a monorepo unless they have separate git histories.

@@ -1,121 +1,336 @@
+"""
+gateway/views.py
+
+All gateway-facing API views.
+
+Authentication contract:
+  - DeviceRegisterView   : uses GATEWAY_REGISTRATION_SECRET (server-to-server, one-time)
+  - All other views      : GatewayDeviceAuthentication (Bearer <device_token>) + IsActiveGatewayDevice
+"""
+import logging
+from django.conf import settings
+from django.utils import timezone
+from django.db import transaction
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
-from django.utils import timezone
-from .models import WebhookEvent
+from .authentication import GatewayDeviceAuthentication, IsActiveGatewayDevice
+from .models import GatewayDevice, WebhookEvent
+from .serializers import (
+    DeviceRegistrationSerializer,
+    DeviceRegistrationResponseSerializer,
+    DevicePublicSerializer,
+)
 from messaging.models import SMSMessage, DeliveryEvent, InboundSMS
-from django.db import transaction, models
+from django.db import models
 import phonenumbers
 
-class WebhookDeliveryView(APIView):
-    # Webhooks usually use a different authentication method (e.g., signature or fixed token),
-    # so we might bypass the default TokenAuthentication or use a custom permission.
-    # For now, we will allow it and simulate basic token validation in the header.
+logger = logging.getLogger(__name__)
+
+
+# ==============================================================================
+# DEVICE REGISTRATION
+# ==============================================================================
+
+class DeviceRegisterView(APIView):
+    """
+    POST /api/gateway/devices/register/
+
+    Register a physical Android gateway device.
+    Protected by GATEWAY_REGISTRATION_SECRET (shared server-side secret),
+    separate from the per-device token that this endpoint generates.
+
+    Authentication: X-Registration-Secret header
+    Permission:     None (public but secret-protected)
+
+    Idempotent: if device_identifier already exists, returns the existing
+    device record WITHOUT rotating the token.
+    """
     permission_classes = []
     authentication_classes = []
 
     def post(self, request, *args, **kwargs):
-        # 1. Basic security validation (Mocked for local gateway)
-        secret_token = request.headers.get('X-Gateway-Token')
-        if secret_token != 'local-secure-token':
-            return Response({"error": "Unauthorized webhook"}, status=status.HTTP_401_UNAUTHORIZED)
+        # 1. Verify registration secret
+        registration_secret = request.headers.get('X-Registration-Secret', '')
+        expected_secret = settings.GATEWAY_REGISTRATION_SECRET
+        if not registration_secret or registration_secret != expected_secret:
+            logger.warning("DeviceRegisterView: unauthorized registration attempt from %s", request.META.get('REMOTE_ADDR'))
+            return Response({"error": "Invalid registration secret."}, status=status.HTTP_401_UNAUTHORIZED)
 
-        payload = request.data
-        provider_message_id = payload.get('message_id')
-        new_status = payload.get('status')
-        event_id = payload.get('event_id')
+        serializer = DeviceRegistrationSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        if not provider_message_id or not new_status:
-            return Response({"error": "Missing required fields"}, status=status.HTTP_400_BAD_REQUEST)
+        device_identifier = serializer.validated_data['device_identifier']
+        device_name = serializer.validated_data['device_name']
+        phone_number = serializer.validated_data.get('phone_number', '')
 
-        with transaction.atomic():
-            # 2. Idempotency Check using WebhookEvent
-            # Check if we already processed this exact event_id
-            if event_id and WebhookEvent.objects.filter(raw_payload__event_id=event_id, status='PROCESSED').exists():
-                return Response({"message": "Already processed"}, status=status.HTTP_200_OK)
-
-            # Record the incoming webhook
-            webhook_event = WebhookEvent.objects.create(
-                event_type='delivery_receipt',
-                raw_payload=payload,
-                status='PENDING'
+        # 2. Idempotency — return existing device without token rotation
+        try:
+            device = GatewayDevice.objects.get(device_identifier=device_identifier)
+            logger.info("DeviceRegisterView: device '%s' already exists — returning existing record", device_identifier)
+            # Return existing device WITHOUT the token (token already issued)
+            return Response(
+                DevicePublicSerializer(device).data,
+                status=status.HTTP_200_OK
             )
+        except GatewayDevice.DoesNotExist:
+            pass
 
-            # 3. Process the state transition
-            try:
-                sms_message = SMSMessage.objects.get(provider_message_id=provider_message_id)
-                
-                # Check for state transition idempotency (e.g., if we already marked it delivered)
-                if sms_message.status == new_status and sms_message.delivery_events.filter(status=new_status).exists():
-                    webhook_event.status = 'IGNORED'
-                    webhook_event.save()
-                    return Response({"message": "Duplicate state transition ignored"}, status=status.HTTP_200_OK)
+        # 3. Create new device with a fresh cryptographic token
+        token = GatewayDevice.generate_token()
+        device = GatewayDevice.objects.create(
+            device_identifier=device_identifier,
+            name=device_name,
+            phone_number=phone_number,
+            device_token=token,
+            status='ACTIVE',
+            is_active=True,
+        )
+        logger.info("DeviceRegisterView: registered new device '%s' (id=%s)", device_identifier, device.id)
 
-                # Create the delivery event
-                DeliveryEvent.objects.create(
-                    message=sms_message,
-                    status=new_status,
-                    description=payload.get('description', ''),
-                    provider_timestamp=timezone.now() # In real scenario, parse payload.get('timestamp')
-                )
+        # Return token ONLY on initial registration
+        response_data = DeviceRegistrationResponseSerializer(device).data
+        return Response(response_data, status=status.HTTP_201_CREATED)
 
-                # Update main message status and timestamp
-                sms_message.status = new_status
-                if new_status == 'DELIVERED':
-                    sms_message.delivered_at = timezone.now()
-                elif new_status == 'FAILED' or new_status == 'UNDELIVERED':
-                    sms_message.failed_at = timezone.now()
-                    sms_message.failure_reason = payload.get('description', 'Unknown failure')
-                
-                sms_message.save()
 
-                webhook_event.status = 'PROCESSED'
-                webhook_event.save()
+# ==============================================================================
+# DEVICE HEARTBEAT
+# ==============================================================================
 
-                return Response({"message": "Webhook processed successfully"}, status=status.HTTP_200_OK)
+class DeviceHeartbeatView(APIView):
+    """
+    POST /api/gateway/devices/heartbeat/
 
-            except SMSMessage.DoesNotExist:
-                webhook_event.status = 'FAILED'
-                webhook_event.save()
-                # Still return 200 OK so the provider doesn't retry infinitely for a message we don't know about
-                return Response({"error": "Message not found"}, status=status.HTTP_200_OK)
+    Called periodically by the Android app to signal the device is online.
+    Updates last_seen_at on the GatewayDevice record.
+
+    Authentication: Bearer <device_token>
+    """
+    authentication_classes = [GatewayDeviceAuthentication]
+    permission_classes = [IsActiveGatewayDevice]
+
+    def post(self, request, *args, **kwargs):
+        device = request.gateway_device
+        device.touch()
+        logger.info("DeviceHeartbeatView: heartbeat from '%s'", device.device_identifier)
+        return Response({
+            "device_id": str(device.id),
+            "device_identifier": device.device_identifier,
+            "status": "online",
+            "is_online": device.is_online(),
+            "last_seen_at": device.last_seen_at,
+        }, status=status.HTTP_200_OK)
+
+
+# ==============================================================================
+# GATEWAY QUEUE
+# ==============================================================================
 
 class GatewayQueueView(APIView):
-    # Depending on how the physical phone authenticates, we can use the same X-Gateway-Token
-    permission_classes = []
-    authentication_classes = []
+    """
+    GET /api/gateway/queue/
+
+    Polled by the Android gateway device to claim QUEUED messages.
+
+    Authentication: Bearer <device_token>
+
+    UNASSIGNED MESSAGE POLICY (Chunk 2):
+    Messages with gateway_device=NULL are visible to any authenticated active device.
+    This allows the system to work before device-level routing is configured.
+    In a future chunk, explicit device assignment routing can be added.
+
+    Race condition protection:
+    Uses SELECT FOR UPDATE SKIP LOCKED + atomic SENDING transition, so concurrent
+    polls from different devices cannot claim the same message.
+
+    After claiming, last_seen_at is updated (implicit heartbeat).
+    """
+    authentication_classes = [GatewayDeviceAuthentication]
+    permission_classes = [IsActiveGatewayDevice]
 
     def get(self, request, *args, **kwargs):
-        secret_token = request.headers.get('X-Gateway-Token')
-        if secret_token != 'local-secure-token':
-            return Response({"error": "Unauthorized gateway"}, status=status.HTTP_401_UNAUTHORIZED)
+        device = request.gateway_device
 
-        # Fetch messages that are queued and scheduled_time is None or in the past
-        queued_messages = SMSMessage.objects.filter(
-            status='QUEUED'
-        ).filter(
-            models.Q(scheduled_time__isnull=True) | models.Q(scheduled_time__lte=timezone.now())
-        ).order_by('created_at')[:50] # Fetch up to 50 at a time
+        with transaction.atomic():
+            # Fetch messages assigned to this device OR unassigned (NULL)
+            queued_messages = SMSMessage.objects.select_for_update(skip_locked=True).filter(
+                status=SMSMessage.STATUS_QUEUED
+            ).filter(
+                models.Q(gateway_device=device) | models.Q(gateway_device__isnull=True)
+            ).filter(
+                models.Q(scheduled_time__isnull=True) | models.Q(scheduled_time__lte=timezone.now())
+            ).order_by('created_at')[:50]
 
-        messages_data = [{
-            "id": msg.provider_message_id or str(msg.id), # Fallback to our internal ID
-            "internal_id": str(msg.id),
-            "recipient": msg.recipient_number,
-            "body": msg.body
-        } for msg in queued_messages]
+            message_list = list(queued_messages)
+            message_ids = [m.id for m in message_list]
+
+            # Atomically claim: assign device + transition to SENDING
+            SMSMessage.objects.filter(id__in=message_ids).update(
+                status=SMSMessage.STATUS_SENDING,
+                gateway_device=device,
+                updated_at=timezone.now()
+            )
+
+        # Implicit heartbeat — polling counts as activity
+        device.touch()
+
+        logger.info(
+            "GatewayQueueView: device '%s' claimed %s message(s)",
+            device.device_identifier, len(message_list)
+        )
+
+        messages_data = [
+            {
+                "id": str(msg.id),
+                "recipient": msg.recipient_number,
+                "body": msg.body,
+            }
+            for msg in message_list
+        ]
 
         return Response({"messages": messages_data}, status=status.HTTP_200_OK)
 
-class WebhookInboundView(APIView):
-    permission_classes = []
-    authentication_classes = []
+
+# ==============================================================================
+# DELIVERY WEBHOOK
+# ==============================================================================
+
+class WebhookDeliveryView(APIView):
+    """
+    POST /api/gateway/webhooks/delivery/
+
+    Receives delivery status updates from the Android gateway device.
+
+    Authentication: Bearer <device_token>
+
+    Ownership check: a device can only update SMS messages it was assigned.
+    Cross-device updates return 403 Forbidden.
+
+    Payload:
+        message_id  — SMSMessage UUID returned by /queue/
+        status      — SENT / DELIVERED / FAILED / UNDELIVERED
+        event_id    — unique ID for this event (idempotency key)
+        description — optional human-readable detail
+    """
+    authentication_classes = [GatewayDeviceAuthentication]
+    permission_classes = [IsActiveGatewayDevice]
 
     def post(self, request, *args, **kwargs):
-        # 1. Basic security validation
-        secret_token = request.headers.get('X-Gateway-Token')
-        if secret_token != 'local-secure-token':
-            return Response({"error": "Unauthorized webhook"}, status=status.HTTP_401_UNAUTHORIZED)
+        device = request.gateway_device
+        payload = request.data
+        message_id = payload.get('message_id')
+        new_status = payload.get('status')
+        event_id = payload.get('event_id')
 
+        if not message_id or not new_status:
+            return Response(
+                {"error": "Missing required fields: message_id, status"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        with transaction.atomic():
+            # Idempotency — reject already-processed event_ids
+            if event_id and WebhookEvent.objects.filter(
+                raw_payload__event_id=event_id, status='PROCESSED'
+            ).exists():
+                return Response({"message": "Already processed"}, status=status.HTTP_200_OK)
+
+            webhook_event = WebhookEvent.objects.create(
+                event_type='delivery_receipt',
+                raw_payload=payload,
+                gateway_device=device,
+                status='PENDING'
+            )
+
+            # Look up SMSMessage by UUID
+            try:
+                sms_message = SMSMessage.objects.get(id=message_id)
+            except (SMSMessage.DoesNotExist, Exception):
+                # Fallback: try provider_message_id
+                try:
+                    sms_message = SMSMessage.objects.get(provider_message_id=message_id)
+                except SMSMessage.DoesNotExist:
+                    webhook_event.status = 'FAILED'
+                    webhook_event.save()
+                    logger.warning("WebhookDeliveryView: message_id %s not found", message_id)
+                    return Response({"error": "Message not found"}, status=status.HTTP_200_OK)
+
+            # Ownership check — prevent Device A from modifying Device B's SMS
+            if sms_message.gateway_device_id and sms_message.gateway_device_id != device.id:
+                webhook_event.status = 'FAILED'
+                webhook_event.save()
+                logger.warning(
+                    "WebhookDeliveryView: device '%s' attempted to update SMS %s owned by device '%s'",
+                    device.device_identifier, message_id,
+                    sms_message.gateway_device.device_identifier if sms_message.gateway_device else 'unknown'
+                )
+                return Response(
+                    {"error": "Forbidden: this message was not assigned to your device."},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
+            # Idempotency — reject duplicate state transition
+            if sms_message.status == new_status and sms_message.delivery_events.filter(status=new_status).exists():
+                webhook_event.status = 'IGNORED'
+                webhook_event.save()
+                return Response({"message": "Duplicate state transition ignored"}, status=status.HTTP_200_OK)
+
+            # Record delivery event
+            DeliveryEvent.objects.create(
+                message=sms_message,
+                status=new_status,
+                description=payload.get('description', ''),
+                provider_timestamp=timezone.now()
+            )
+
+            # Update SMSMessage status using model helpers
+            if new_status == SMSMessage.STATUS_DELIVERED:
+                sms_message.mark_delivered()
+            elif new_status == SMSMessage.STATUS_SENT:
+                sms_message.mark_sent()
+            elif new_status in [SMSMessage.STATUS_FAILED, SMSMessage.STATUS_UNDELIVERED]:
+                sms_message.mark_failed(reason=payload.get('description', 'Gateway reported failure'))
+            else:
+                sms_message.status = new_status
+                sms_message.save(update_fields=['status', 'updated_at'])
+
+            webhook_event.status = 'PROCESSED'
+            webhook_event.save()
+
+            logger.info(
+                "WebhookDeliveryView: device '%s' updated SMS %s → %s",
+                device.device_identifier, message_id, new_status
+            )
+            return Response({"message": "Webhook processed successfully"}, status=status.HTTP_200_OK)
+
+
+# ==============================================================================
+# INBOUND WEBHOOK
+# ==============================================================================
+
+class WebhookInboundView(APIView):
+    """
+    POST /api/gateway/webhooks/inbound/
+
+    Receives inbound SMS messages captured by the Android gateway device.
+
+    Authentication: Bearer <device_token>
+
+    The authenticated device is recorded as the gateway_device on the
+    InboundSMS record for traceability.
+
+    Payload:
+        message_id — unique ID from the device (idempotency key)
+        sender     — sender phone number
+        recipient  — gateway SIM phone number
+        message    — SMS body text
+    """
+    authentication_classes = [GatewayDeviceAuthentication]
+    permission_classes = [IsActiveGatewayDevice]
+
+    def post(self, request, *args, **kwargs):
+        device = request.gateway_device
         payload = request.data
         provider_message_id = payload.get('message_id')
         sender = payload.get('sender')
@@ -123,29 +338,36 @@ class WebhookInboundView(APIView):
         body = payload.get('message')
 
         if not all([provider_message_id, sender, recipient, body]):
-            return Response({"error": "Missing required fields"}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {"error": "Missing required fields: message_id, sender, recipient, message"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
         with transaction.atomic():
-            # 2. Idempotency Check using provider_message_id
+            # Idempotency
             if InboundSMS.objects.filter(provider_message_id=provider_message_id).exists():
                 return Response({"message": "Already processed"}, status=status.HTTP_200_OK)
 
-            # 3. Normalize sender number
+            # Normalize sender to E.164 (PH region)
             try:
                 parsed = phonenumbers.parse(sender, "PH")
                 if phonenumbers.is_valid_number(parsed):
                     sender = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
             except Exception:
-                pass  # Fallback to the raw string if unparseable
+                pass
 
-            # 4. Create InboundSMS record
             InboundSMS.objects.create(
                 sender_number=sender,
                 recipient_number=recipient,
                 body=body,
+                gateway_device=device,
                 provider_message_id=provider_message_id,
                 processed_status='PENDING',
-                received_at=timezone.now() # Real payload might contain timestamp
+                received_at=timezone.now()
             )
-            
+
+            logger.info(
+                "WebhookInboundView: device '%s' received inbound SMS from %s (msg_id=%s)",
+                device.device_identifier, sender, provider_message_id
+            )
             return Response({"message": "Inbound message received"}, status=status.HTTP_200_OK)

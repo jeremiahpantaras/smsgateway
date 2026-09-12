@@ -15,15 +15,20 @@ class DeliveryEventSerializer(serializers.ModelSerializer):
 
 class MessageDetailSerializer(serializers.ModelSerializer):
     delivery_events = DeliveryEventSerializer(many=True, read_only=True)
+    gateway_device_name = serializers.SerializerMethodField()
 
     class Meta:
         model = SMSMessage
         fields = [
             'id', 'recipient_number', 'sender_id', 'body', 'status',
             'provider_message_id', 'failure_reason', 'scheduled_time',
-            'created_at', 'sent_at', 'delivered_at', 'failed_at',
+            'retry_count', 'max_retries', 'gateway_device_name',
+            'created_at', 'updated_at', 'sent_at', 'delivered_at', 'failed_at',
             'delivery_events'
         ]
+
+    def get_gateway_device_name(self, obj):
+        return obj.gateway_device.name if obj.gateway_device else None
 
 class SendSMSSerializer(serializers.Serializer):
     to = serializers.CharField(max_length=20)
